@@ -1,0 +1,278 @@
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from openai import OpenAI
+
+
+API_KEY = os.getenv("MIMO_API_KEY", "tp-cimtnw6q20xs4vb5a5jdtxc5vqia0lr327w5s6ovjdbtex3o")
+BASE_URL = os.getenv("MIMO_BASE_URL", "https://token-plan-cn.xiaomimimo.com/v1")
+MODEL = os.getenv("MIMO_MODEL", "mimo-v2.5-pro")
+
+DATA_PATH = Path("contest_data.json")
+OUTPUT_PATH = Path("submission.jsonl")
+
+
+SYSTEM_PROMPT = """You are a careful knowledge-intensive reasoning assistant.
+Answer the question using only the provided data.
+Return only the shortest final answer span. Do not include explanations, citations, JSON, markdown, or full sentences.
+If the question asks "A or B", return only the correct option name.
+If the question asks which item has more/earlier/later/etc., return only that item name.
+If the question asks whether a claim is correct, return only Yes or No.
+If the answer is a number, return the number with no extra words unless units are necessary."""
+
+
+def build_kg_prompt(item: dict[str, Any]) -> str:
+    return f"""Task: knowledge graph question answering.
+
+Question:
+{item["question"]}
+
+Instructions:
+1. Identify the relevant entities in the question.
+2. Use the provided triples to find the needed relations.
+3. Apply all constraints in the question, including comparisons, dates, filters, and uniqueness.
+4. Return only the minimum answer span, not a sentence.
+
+Provided data:
+{item["input"]}"""
+
+
+def build_multi_hop_prompt(item: dict[str, Any]) -> str:
+    context_blocks = []
+    for idx, ctx in enumerate(item["contexts"], start=1):
+        title = ctx.get("title", "")
+        paragraph = ctx.get("paragraph") or " ".join(ctx.get("sentences", []))
+        context_blocks.append(f"[{idx}] Title: {title}\nParagraph: {paragraph}")
+
+    return f"""Task: multi-hop question answering.
+
+Question:
+{item["question"]}
+
+Instructions:
+1. Select the relevant title(s) and paragraph(s).
+2. Chain the facts across paragraphs when needed.
+3. Return only the exact minimum answer span, not a sentence.
+
+Contexts:
+{chr(10).join(context_blocks)}"""
+
+
+def table_to_markdown(table: dict[str, Any]) -> str:
+    header = [str(cell) for cell in table["header"]]
+    rows = [[str(cell) for cell in row] for row in table["rows"]]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * len(header)) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def build_table_prompt(item: dict[str, Any]) -> str:
+    return f"""Task: table question answering.
+
+Question:
+{item["question"]}
+
+Instructions:
+1. Locate the relevant row(s) and column(s).
+2. Decide whether the question asks for counting, filtering, comparison, aggregation, or direct lookup.
+3. When duplicate listings are present, follow the question wording about whether to count duplicates.
+4. For choice/comparison questions, return only the selected row/column value.
+5. Return only the minimum answer span, not a sentence.
+
+Table:
+{table_to_markdown(item["table"])}"""
+
+
+def build_prompt(item: dict[str, Any]) -> str:
+    task_type = item.get("task_type")
+    if task_type == "knowledge_graph":
+        return build_kg_prompt(item)
+    if task_type == "multi_hop_qa":
+        return build_multi_hop_prompt(item)
+    if task_type == "table_qa":
+        return build_table_prompt(item)
+    raise ValueError(f"Unknown task_type: {task_type!r}")
+
+
+def normalize_answer(text: str) -> str:
+    answer = text.strip()
+    if answer.startswith("```") and answer.endswith("```"):
+        answer = answer.strip("`").strip()
+    if answer.lower().startswith("answer:"):
+        answer = answer.split(":", 1)[1].strip()
+    return " ".join(answer.split())
+
+
+def looks_verbose(answer: str) -> bool:
+    text = answer.strip()
+    lowered = text.lower()
+    verbose_markers = [
+        ";",
+        " is ",
+        " was ",
+        " were ",
+        " has ",
+        " had ",
+        " refers to ",
+        " described as ",
+        " not mentioned",
+        " claim is correct",
+        " currently playing",
+    ]
+    return len(text) > 35 and any(marker in lowered for marker in verbose_markers)
+
+
+def compact_answer(client: OpenAI, item: dict[str, Any], answer: str) -> str:
+    prompt = f"""Question:
+{item["question"]}
+
+Draft answer:
+{answer}
+
+Rewrite the draft answer as the shortest possible final answer span.
+Preserve all required answer slots, but remove explanations and full-sentence wording.
+Examples:
+- "A had 18; B had 21" -> "A"
+- "X has more acts." -> "X"
+- "The claim is correct." -> "Yes"
+- "The topic is human rights." -> "human rights"
+
+Return only the compact answer."""
+    compacted = ask_model(client, prompt, max_retries=3)
+    return compacted or answer
+
+
+def load_done_ids(path: Path) -> set[int]:
+    done_ids: set[int] = set()
+    if not path.exists():
+        return done_ids
+
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                done_ids.add(int(json.loads(line)["id"]))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+    return done_ids
+
+
+def ask_model(client: OpenAI, prompt: str, max_retries: int = 8) -> str:
+    last_error: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0,
+                max_tokens=512,
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+            content = response.choices[0].message.content or ""
+            return normalize_answer(content)
+        except Exception as exc:  # API providers can raise several transport/error classes.
+            last_error = exc
+            if attempt == max_retries:
+                break
+            message = str(exc).lower()
+            if "429" in message or "rate" in message or "too many requests" in message:
+                wait_seconds = min(90, 10 * attempt)
+            else:
+                wait_seconds = min(30, 2 * attempt)
+            print(f"API error on attempt {attempt}/{max_retries}: {exc}. Retrying in {wait_seconds}s.", flush=True)
+            time.sleep(wait_seconds)
+    raise RuntimeError(f"API call failed after {max_retries} attempts: {last_error}") from last_error
+
+
+def solve_items(
+    data_path: Path,
+    output_path: Path,
+    limit: int | None,
+    start_id: int | None,
+    end_id: int | None,
+    resume: bool,
+    request_interval: float,
+) -> None:
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+    if start_id is not None:
+        data = [item for item in data if int(item["id"]) >= start_id]
+    if end_id is not None:
+        data = [item for item in data if int(item["id"]) <= end_id]
+    if limit is not None:
+        data = data[:limit]
+
+    done_ids = load_done_ids(output_path) if resume else set()
+    mode = "a" if resume else "w"
+    client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+
+    total = len(data)
+    solved = 0
+    with output_path.open(mode, encoding="utf-8") as out:
+        for index, item in enumerate(data, start=1):
+            item_id = int(item["id"])
+            if item_id in done_ids:
+                print(f"[{index}/{total}] skip id={item_id} (already done)", flush=True)
+                continue
+
+            prompt = build_prompt(item)
+            answer = ask_model(client, prompt)
+            if looks_verbose(answer):
+                answer = compact_answer(client, item, answer)
+            record = {"id": item_id, "answer": answer}
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out.flush()
+
+            solved += 1
+            print(f"[{index}/{total}] id={item_id} answer={answer}", flush=True)
+            if request_interval > 0:
+                time.sleep(request_interval)
+
+    print(f"Finished. Newly solved: {solved}. Output: {output_path}", flush=True)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Solve contest_data.json and write JSONL answers.")
+    parser.add_argument("--data", type=Path, default=DATA_PATH, help="Input contest data JSON path.")
+    parser.add_argument("--output", type=Path, default=OUTPUT_PATH, help="Output JSONL path.")
+    parser.add_argument("--limit", type=int, default=None, help="Only solve the first N selected samples.")
+    parser.add_argument("--start-id", type=int, default=None, help="Only solve samples with id >= START_ID.")
+    parser.add_argument("--end-id", type=int, default=None, help="Only solve samples with id <= END_ID.")
+    parser.add_argument("--request-interval", type=float, default=1.0, help="Seconds to wait after each request.")
+    parser.add_argument("--no-resume", action="store_true", help="Overwrite output instead of appending missing ids.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if not API_KEY:
+        print("Missing API key. Set MIMO_API_KEY or fill API_KEY in test.py.", file=sys.stderr)
+        return 1
+
+    solve_items(
+        data_path=args.data,
+        output_path=args.output,
+        limit=args.limit,
+        start_id=args.start_id,
+        end_id=args.end_id,
+        resume=not args.no_resume,
+        request_interval=args.request_interval,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
